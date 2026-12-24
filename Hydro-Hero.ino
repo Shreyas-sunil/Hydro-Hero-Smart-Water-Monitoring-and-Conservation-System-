@@ -3,7 +3,7 @@
 #include <EEPROM.h>
 #include <ArduinoJson.h>
 #include <time.h>
-#include <SPIFFS.h>
+#include <esp_mac.h>
 
 // Pin definitions
 #define FLOW_SENSOR_PIN 27
@@ -31,7 +31,7 @@ struct DeviceInfo {
   String firmwareVersion = "4.0.0";
   String location = "Main Supply Line";
   String deviceID;
-  String timezone = "GMT-5";
+  String timezone = "IST-5:30";  // POSIX form: the sign is reversed, so UTC+5:30 is -5:30
 };
 
 DeviceInfo device;
@@ -172,7 +172,6 @@ SystemConfig config;
 
 // System health
 struct SystemHealth {
-  float cpuLoad = 0;
   float memoryUsage = 0;
   float uptime = 0;
   int wifiSignal = 0;
@@ -239,7 +238,7 @@ ScheduledTask tasks[MAX_TASKS];
 int taskCount = 0;
 
 // Forward declarations
-void IRAM_ATTR pulseCounter();
+void pulseCounter();
 void updateFlowData();
 void checkAlerts();
 void updateStatistics();
@@ -252,7 +251,6 @@ void handleValve(bool state);
 void playAlertTone(int pattern);
 void updateLEDStatus();
 void saveToHistory();
-void generateReport();
 void backupData();
 void syncTime();
 void sendNotification(String message);
@@ -261,71 +259,49 @@ void updateZoneData();
 void checkSystemHealth();
 
 // ============ EEPROM Management ============
+// Only plain values go to EEPROM. SystemConfig and DeviceInfo hold String objects, which are
+// pointers: storing them byte for byte would crash the board on the next boot.
+#define SETTINGS_MAGIC 0x48483031  // "HH01"; change it when StoredSettings changes
+
+struct StoredSettings {
+  uint32_t magic;
+  AlertThresholds thresholds;
+  bool autoValveShutdown;
+  bool soundAlerts;
+  bool ledIndicators;
+  float totalLitres;
+};
+static_assert(sizeof(StoredSettings) <= EEPROM_SIZE, "settings do not fit in EEPROM");
+
 void saveConfig() {
-  EEPROM.begin(EEPROM_SIZE);
-  int addr = 0;
-  
-  // Save thresholds
-  EEPROM.put(addr, thresholds);
-  addr += sizeof(thresholds);
-  
-  // Save config
-  EEPROM.put(addr, config);
-  addr += sizeof(config);
-  
-  // Save device info
-  EEPROM.writeString(addr, device.name);
-  addr += device.name.length() + 1;
-  EEPROM.writeString(addr, device.location);
-  addr += device.location.length() + 1;
-  EEPROM.writeString(addr, device.timezone);
-  addr += device.timezone.length() + 1;
-  
-  // Save totals
-  EEPROM.put(addr, flow.totalLitres);
-  addr += sizeof(flow.totalLitres);
-  
-  EEPROM.commit();
-  EEPROM.end();
-  
-  logEvent("Config", "Configuration saved", 2, "System");
+  StoredSettings s = {SETTINGS_MAGIC, thresholds, config.autoValveShutdown, config.soundAlerts,
+                      config.ledIndicators, flow.totalLitres};
+  EEPROM.put(0, s);
+  bool ok = EEPROM.commit();
+  logEvent("Config", ok ? "Settings and total saved" : "EEPROM write failed", ok ? 1 : 3, "Storage");
 }
 
 void loadConfig() {
-  EEPROM.begin(EEPROM_SIZE);
-  int addr = 0;
-  
-  // Load thresholds
-  EEPROM.get(addr, thresholds);
-  addr += sizeof(thresholds);
-  
-  // Load config
-  EEPROM.get(addr, config);
-  addr += sizeof(config);
-  
-  // Load device info
-  device.name = EEPROM.readString(addr);
-  addr += device.name.length() + 1;
-  device.location = EEPROM.readString(addr);
-  addr += device.location.length() + 1;
-  device.timezone = EEPROM.readString(addr);
-  addr += device.timezone.length() + 1;
-  
-  // Load totals
-  EEPROM.get(addr, flow.totalLitres);
-  addr += sizeof(flow.totalLitres);
-  
-  EEPROM.end();
-  
-  // Generate device ID from MAC address
+  StoredSettings s;
+  EEPROM.get(0, s);
+  if (s.magic == SETTINGS_MAGIC) {
+    thresholds = s.thresholds;
+    config.autoValveShutdown = s.autoValveShutdown;
+    config.soundAlerts = s.soundAlerts;
+    config.ledIndicators = s.ledIndicators;
+    flow.totalLitres = s.totalLitres;
+    logEvent("Config", "Settings loaded", 2, "Storage");
+  } else {
+    logEvent("Config", "First boot: using default settings", 2, "Storage");
+  }
+
+  // Device ID from the MAC address
   uint8_t mac[6];
-  esp_read_mac(mac);
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
   char macStr[18];
-  sprintf(macStr, "%02X:%02X:%02X:%02X:%02X:%02X", 
-          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  snprintf(macStr, sizeof(macStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   device.deviceID = String(macStr);
-  
-  logEvent("Config", "Configuration loaded", 2, "System");
 }
 
 // ============ Event Logging ============
@@ -346,11 +322,13 @@ void logEvent(String type, String message, int priority, String source) {
 
 // ============ Alert Management ============
 void addAlert(String type, String message, int severity) {
-  // Check if similar alert already exists
+  // One active alert per type (the message holds live readings, so it cannot be the key).
+  // Zone leaks are the exception: each zone keeps its own.
   for (int i = 0; i < MAX_ALERTS; i++) {
-    if (alerts[i].active && alerts[i].type == type && 
-        alerts[i].message == message) {
-      return;  // Alert already exists
+    if (alerts[i].active && alerts[i].type == type &&
+        (type != "ZoneLeak" || alerts[i].message == message)) {
+      alerts[i].message = message;
+      return;
     }
   }
   
@@ -385,8 +363,16 @@ void clearAlert(int index) {
   }
 }
 
+// Ends an alert once its cause is gone, so the next occurrence raises a new one.
+void clearAlertType(const String& type) {
+  for (int i = 0; i < MAX_ALERTS; i++) {
+    if (alerts[i].type == type) alerts[i].active = false;
+  }
+}
+
 // ============ Advanced Statistics ============
 void updateStatistics() {
+  if (timeInfo.timeSynced) getLocalTime(&timeInfo.timeinfo, 0);
   // Update basic stats
   stats.sampleCount++;
   stats.averageFlow = ((stats.averageFlow * (stats.sampleCount - 1)) + flow.flowRate) / stats.sampleCount;
@@ -401,7 +387,10 @@ void updateStatistics() {
       flow.currentHour = hour;
       flow.hourlyUsage[hour] = 0;
     }
-    flow.hourlyUsage[hour] += flow.flowRate / 60.0;  // Convert L/min to L for this minute
+    // Litres since the last run, taken from the running total
+    static float lastTotal = flow.totalLitres;
+    flow.hourlyUsage[hour] += flow.totalLitres - lastTotal;
+    lastTotal = flow.totalLitres;
   }
   
   // Calculate percentiles (simplified)
@@ -432,28 +421,7 @@ void updateStatistics() {
     stats.flowPercentiles[2] = sorted[49];  // 50th (median)
     stats.flowPercentiles[3] = sorted[74];  // 75th
     stats.flowPercentiles[4] = sorted[89];  // 90th
-  }
-  
-  // Calculate usage trend (7-day moving average)
-  static float dailyTotals[7] = {0};
-  static int dayIndex = 0;
-  static unsigned long lastDayUpdate = 0;
-  
-  if (millis() - lastDayUpdate > 86400000) {
-    dailyTotals[dayIndex] = flow.dailyLitres;
-    dayIndex = (dayIndex + 1) % 7;
-    
-    float sum = 0;
-    for (int i = 0; i < 7; i++) sum += dailyTotals[i];
-    stats.weeklyAverage = sum / 7;
-    
-    // Calculate trend
-    if (stats.dailyAverage > 0) {
-      stats.usageTrend = ((stats.weeklyAverage - stats.dailyAverage) / stats.dailyAverage) * 100;
-    }
-    stats.dailyAverage = flow.dailyLitres;
-    
-    lastDayUpdate = millis();
+    stats.medianFlow = stats.flowPercentiles[2];
   }
 }
 
@@ -466,6 +434,8 @@ void checkAlerts() {
     addAlert("HighFlow", 
              String("High flow detected: ") + flow.flowRate + " L/min (Threshold: " + thresholds.maxFlowThreshold + " L/min)",
              3);
+  } else {
+    clearAlertType("HighFlow");
   }
   
   // 2. Leak detection
@@ -480,7 +450,10 @@ void checkAlerts() {
       addAlert("Leak", 
                "Continuous flow detected for over " + String(thresholds.anomalyWindow / 60000) + " minutes. Possible leak.",
                4);
-      if (config.autoValveShutdown) handleValve(false);
+      if (config.autoValveShutdown) {
+        logEvent("Valve", "Closing valve because of a suspected leak", 4, "Control");
+        handleValve(false);
+      }
     }
   } else {
     leakChecking = false;
@@ -490,6 +463,7 @@ void checkAlerts() {
   static unsigned long lastUsageTime = 0;
   if (flow.flowRate > 0.1) {
     lastUsageTime = now;
+    clearAlertType("NoUsage");
   } else if (now - lastUsageTime > (thresholds.noUsageThreshold * 3600000)) {
     addAlert("NoUsage",
              "No water usage detected for " + String(thresholds.noUsageThreshold) + " hours",
@@ -532,10 +506,12 @@ void checkAlerts() {
              "Daily cost (" + String(billing.dailyCost) + ") exceeds budget limit",
              2);
     billing.budgetAlert = true;
+  } else {
+    clearAlertType("Budget");
   }
   
   // 7. System health alerts
-  if (health.memoryUsage < 20) {  // Less than 20KB free
+  if (health.uptime > 0 && health.memoryUsage < 20) {  // Less than 20KB free; uptime is 0 until the first health check
     addAlert("Memory",
              "Low memory: " + String(health.memoryUsage) + "KB free",
              3);
@@ -545,65 +521,62 @@ void checkAlerts() {
     addAlert("WiFi",
              "Weak WiFi signal: " + String(health.wifiSignal) + " dBm",
              2);
+  } else {
+    clearAlertType("WiFi");
   }
 }
 
 // ============ Advanced Predictions ============
+// Totals of finished days, newest first.
+float pastDays[7] = {0};
+int pastDayCount = 0;
+
 void updatePredictions() {
-  // Simple moving average prediction
-  static float last7Days[7] = {0};
-  static int dayPtr = 0;
-  static unsigned long lastPrediction = 0;
-  
-  if (millis() - lastPrediction > 3600000) {  // Update hourly
-    last7Days[dayPtr] = flow.dailyLitres;
-    dayPtr = (dayPtr + 1) % 7;
-    
-    // Calculate weighted average
-    float weightedSum = 0;
-    float weightSum = 0;
-    
-    for (int i = 0; i < 7; i++) {
-      int idx = (dayPtr - i + 7) % 7;
-      weightedSum += last7Days[idx] * predictions.weights[i];
-      weightSum += predictions.weights[i];
-    }
-    
-    predictions.predictedDailyUsage = weightedSum / weightSum;
-    predictions.predictedWeeklyUsage = predictions.predictedDailyUsage * 7;
-    predictions.predictedMonthlyUsage = predictions.predictedDailyUsage * 30;
-    
-    // Adjust for season (simple simulation)
-    if (timeInfo.timeSynced) {
-      int month = timeInfo.timeinfo.tm_mon;
-      // Higher usage in summer months (June-August in northern hemisphere)
-      if (month >= 5 && month <= 7) {
-        predictions.seasonalFactor = 1.2;
-      } else if (month >= 11 || month <= 1) {  // Winter
-        predictions.seasonalFactor = 0.8;
-      } else {
-        predictions.seasonalFactor = 1.0;
-      }
-      
-      predictions.predictedDailyUsage *= predictions.seasonalFactor;
-    }
-    
-    // Calculate confidence score based on data variance
-    float variance = 0;
-    float mean = 0;
-    for (int i = 0; i < 7; i++) mean += last7Days[i];
-    mean /= 7;
-    
-    for (int i = 0; i < 7; i++) {
-      variance += pow(last7Days[i] - mean, 2);
-    }
-    variance /= 7;
-    
-    predictions.confidenceScore = 100 - (sqrt(variance) / mean * 100);
-    predictions.confidenceScore = constrain(predictions.confidenceScore, 0, 100);
-    
-    lastPrediction = millis();
+  if (pastDayCount == 0) return;  // needs at least one full day
+
+  // Weighted average, newest day first
+  float weightedSum = 0, weightSum = 0, mean = 0;
+  for (int i = 0; i < pastDayCount; i++) {
+    weightedSum += pastDays[i] * predictions.weights[i];
+    weightSum += predictions.weights[i];
+    mean += pastDays[i];
   }
+  mean /= pastDayCount;
+
+  // Seasonal factor (northern hemisphere)
+  predictions.seasonalFactor = 1.0;
+  if (timeInfo.timeSynced) {
+    int month = timeInfo.timeinfo.tm_mon;  // 0 = January
+    if (month >= 5 && month <= 7) predictions.seasonalFactor = 1.2;         // June to August
+    else if (month == 11 || month <= 1) predictions.seasonalFactor = 0.8;   // December to February
+  }
+
+  predictions.predictedDailyUsage = weightedSum / weightSum * predictions.seasonalFactor;
+  predictions.predictedWeeklyUsage = predictions.predictedDailyUsage * 7;
+  predictions.predictedMonthlyUsage = predictions.predictedDailyUsage * 30;
+
+  // Confidence falls as the days differ more from each other
+  float variance = 0;
+  for (int i = 0; i < pastDayCount; i++) variance += sq(pastDays[i] - mean);
+  variance /= pastDayCount;
+  predictions.confidenceScore = mean > 0 ? constrain(100 - sqrtf(variance) / mean * 100, 0.0f, 100.0f) : 0;
+}
+
+// Called once at the end of each day, before the daily counter is reset.
+void closeDay() {
+  if (pastDayCount > 0) {
+    float sum = 0;
+    for (int i = 0; i < pastDayCount; i++) sum += pastDays[i];
+    stats.weeklyAverage = sum / pastDayCount;
+    if (stats.weeklyAverage > 0) {
+      stats.usageTrend = (flow.dailyLitres - stats.weeklyAverage) / stats.weeklyAverage * 100;
+    }
+  }
+  for (int i = 6; i > 0; i--) pastDays[i] = pastDays[i - 1];
+  pastDays[0] = flow.dailyLitres;
+  if (pastDayCount < 7) pastDayCount++;
+  stats.dailyAverage = flow.dailyLitres;
+  flow.dailyLitres = 0;
 }
 
 // ============ Water Quality Monitoring ============
@@ -686,7 +659,6 @@ void handleRoot() {
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
       <title>Hydro-Hero Dashboard</title>
-      <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
       <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: #333; }
@@ -715,25 +687,19 @@ void handleRoot() {
         
         <div class="nav">
           <a href="/">Dashboard</a>
-          <a href="/analytics">Analytics</a>
           <a href="/alerts">Alerts</a>
-          <a href="/zones">Zones</a>
-          <a href="/quality">Water Quality</a>
-          <a href="/billing">Billing</a>
-          <a href="/system">System</a>
-          <a href="/settings">Settings</a>
-          <a href="/api">API</a>
+          <a href="/api/status">Status (JSON)</a>
         </div>
         
         <div class="dashboard">
           <!-- Flow Information -->
           <div class="card">
             <h3>Flow Information</h3>
-            <div class="stat">%FLOW_RATE% L/min</div>
+            <div class="stat"><span id="rate">%FLOW_RATE%</span> L/min</div>
             <div class="label">Current Flow Rate</div>
-            <div class="stat">%TOTAL_LITRES% L</div>
+            <div class="stat"><span id="total">%TOTAL_LITRES%</span> L</div>
             <div class="label">Total Consumption</div>
-            <div class="stat">%DAILY_LITRES% L</div>
+            <div class="stat"><span id="daily">%DAILY_LITRES%</span> L</div>
             <div class="label">Today's Usage</div>
           </div>
           
@@ -742,7 +708,7 @@ void handleRoot() {
             <h3>System Status</h3>
             <p>WiFi: %WIFI_STRENGTH% dBm</p>
             <p>Memory: %FREE_MEM% KB free</p>
-            <p>Valve: %VALVE_STATUS%</p>
+            <p>Valve: <span id="valve">%VALVE_STATUS%</span></p>
             <p>Last Alert: %LAST_ALERT%</p>
           </div>
           
@@ -763,8 +729,8 @@ void handleRoot() {
           
           <!-- Charts -->
           <div class="card" style="grid-column: span 2;">
-            <h3>Flow History (Last Hour)</h3>
-            <canvas id="flowChart"></canvas>
+            <h3>Flow since this page was opened</h3>
+            <canvas id="flowChart" width="800" height="300"></canvas>
           </div>
           
           <!-- Quick Actions -->
@@ -772,51 +738,51 @@ void handleRoot() {
             <h3>Quick Actions</h3>
             <button class="btn" onclick="toggleValve()">Toggle Valve</button>
             <button class="btn" onclick="acknowledgeAlerts()">Acknowledge Alerts</button>
-            <button class="btn" onclick="generateReport()">Generate Report</button>
-            <button class="btn" onclick="rebootSystem()">Reboot System</button>
           </div>
         </div>
       </div>
       
       <script>
-        // Update data every 5 seconds
-        setInterval(updateDashboard, 5000);
-        
+        const el = id => document.getElementById(id);
+        const history = [];
+
+        function drawChart() {
+          const c = el('flowChart'), g = c.getContext('2d');
+          const max = Math.max(1, ...history);
+          g.clearRect(0, 0, c.width, c.height);
+          g.fillText(max.toFixed(1) + ' L/min', 4, 12);
+          g.strokeStyle = 'rgb(75, 192, 192)';
+          g.lineWidth = 2;
+          g.beginPath();
+          history.forEach((v, i) => g.lineTo(i * c.width / 719, c.height - 4 - v / max * (c.height - 24)));
+          g.stroke();
+        }
+
         async function updateDashboard() {
-          const response = await fetch('/api/status');
-          const data = await response.json();
-          
-          // Update all data fields
-          document.querySelectorAll('[data-field]').forEach(el => {
-            const field = el.getAttribute('data-field');
-            if (data[field] !== undefined) {
-              el.textContent = data[field];
-            }
-          });
+          try {
+            const data = await (await fetch('/api/status')).json();
+            el('rate').textContent = data.flow.rate.toFixed(2);
+            el('total').textContent = data.flow.total.toFixed(1);
+            el('daily').textContent = data.flow.daily.toFixed(1);
+            el('valve').textContent = data.valve;
+            history.push(data.flow.rate);
+            if (history.length > 720) history.shift();  // one hour at 5 s
+            drawChart();
+          } catch (e) { /* board unreachable: keep the last values */ }
         }
-        
-        function toggleValve() {
-          fetch('/api/valve/toggle', { method: 'POST' });
+
+        async function toggleValve() {
+          await fetch('/api/valve/toggle', { method: 'POST' });
+          updateDashboard();
         }
-        
-        // Initialize chart
-        const ctx = document.getElementById('flowChart').getContext('2d');
-        const flowChart = new Chart(ctx, {
-          type: 'line',
-          data: {
-            labels: [],
-            datasets: [{
-              label: 'Flow Rate (L/min)',
-              data: [],
-              borderColor: 'rgb(75, 192, 192)',
-              tension: 0.1
-            }]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false
-          }
-        });
+
+        async function acknowledgeAlerts() {
+          await fetch('/api/alerts/acknowledge', { method: 'POST' });
+          location.reload();
+        }
+
+        updateDashboard();
+        setInterval(updateDashboard, 5000);
       </script>
     </body>
     </html>
@@ -891,11 +857,11 @@ void handleAPIStatus() {
   doc["billing"]["budgetAlert"] = billing.budgetAlert;
   doc["billing"]["carbonFootprint"] = billing.carbonFootprint;
   
+  doc["valve"] = digitalRead(VALVE_RELAY_PIN) ? "Open" : "Closed";
   doc["system"]["memory"] = health.memoryUsage;
   doc["system"]["wifi"] = health.wifiSignal;
   doc["system"]["voltage"] = health.voltage;
   doc["system"]["temperature"] = health.temperature;
-  doc["system"]["cpuLoad"] = health.cpuLoad;
   
   // Count active alerts
   int activeAlerts = 0;
@@ -911,18 +877,17 @@ void handleAPIStatus() {
 }
 
 // ============ Additional Handlers ============
-void handleAnalytics() {
-  server.send(200, "text/html", "<h1>Analytics Page</h1><p>Detailed analytics coming soon...</p>");
-}
-
 void handleAlertsPage() {
-  String html = "<h1>Alerts</h1>";
+  String html = "<meta charset='UTF-8'><meta name='viewport' content='width=device-width'><title>Hydro-Hero alerts</title>"
+                "<h1>Alerts</h1><p><a href='/'>Dashboard</a></p>"
+                "<script>function acknowledge(i){fetch('/api/alerts/acknowledge?id='+i,{method:'POST'}).then(()=>location.reload())}</script>";
   for (int i = 0; i < MAX_ALERTS; i++) {
     if (alerts[i].active) {
       html += "<div style='border:1px solid #ccc;margin:5px;padding:10px;'>";
       html += "<strong>" + alerts[i].type + "</strong>: " + alerts[i].message;
       html += "<br><small>Severity: " + String(alerts[i].severity) + "</small>";
-      html += "<button onclick='acknowledge(" + String(i) + ")'>Acknowledge</button>";
+      if (alerts[i].acknowledged) html += "<br><small>Acknowledged</small>";
+      else html += " <button onclick='acknowledge(" + String(i) + ")'>Acknowledge</button>";
       html += "</div>";
     }
   }
@@ -931,9 +896,9 @@ void handleAlertsPage() {
 
 // ============ Hardware Control ============
 void handleValve(bool state) {
+  if (digitalRead(VALVE_RELAY_PIN) == (state ? HIGH : LOW)) return;
   digitalWrite(VALVE_RELAY_PIN, state ? HIGH : LOW);
   logEvent("Valve", state ? "Valve opened" : "Valve closed", 2, "Control");
-  addAlert("Valve", state ? "Manual valve open" : "Emergency valve closure", 2);
 }
 
 void playAlertTone(int pattern) {
@@ -973,7 +938,7 @@ void updateLEDStatus() {
   static bool ledState = false;
   
   // Determine blink pattern based on status
-  int blinkPattern = 0;
+  unsigned long blinkPattern = 0;
   
   // Check for critical alerts first
   bool criticalAlert = false;
@@ -988,9 +953,8 @@ void updateLEDStatus() {
     blinkPattern = 100;  // Fast blink
   } else if (flow.flowRate > thresholds.maxFlowThreshold) {
     blinkPattern = 500;  // Medium blink
-} else if (flow.flowRate > thresholds.leakThreshold) {
-  blinkPattern = 1000; // Slow blink
-}
+  } else if (flow.flowRate > thresholds.leakThreshold) {
+    blinkPattern = 1000;  // Slow blink
   } else {
     // Normal operation - heartbeat
     static unsigned long heartbeat = 0;
@@ -1014,7 +978,7 @@ void updateLEDStatus() {
 // ============ System Health Monitoring ============
 void checkSystemHealth() {
   // Update WiFi signal strength
-  health.wifiSignal = WiFi.RSSI();
+  health.wifiSignal = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   
   // Update free memory
   health.memoryUsage = ESP.getFreeHeap() / 1024.0;
@@ -1034,11 +998,6 @@ void checkSystemHealth() {
     logEvent("System", "Weak WiFi signal", 2, "Health");
   }
   
-  // Update CPU load simulation
-  static unsigned long lastIdleTime = 0;
-  unsigned long busyTime = millis() - lastIdleTime;
-  health.cpuLoad = min(100.0, (busyTime / 100.0));
-  lastIdleTime = millis();
 }
 
 // ============ Data History Management ============
@@ -1053,7 +1012,7 @@ void saveToHistory() {
 // ============ Time Synchronization ============
 void syncTime() {
   if (!timeInfo.timeSynced || (millis() - timeInfo.lastSync > timeInfo.syncInterval)) {
-    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    configTzTime(device.timezone.c_str(), "pool.ntp.org", "time.nist.gov");
     
     if (getLocalTime(&timeInfo.timeinfo)) {
       timeInfo.timeSynced = true;
@@ -1096,7 +1055,7 @@ void updateZoneData() {
     if (zones[i].enabled && zones[i].sensorPin == -1) {
       // Simulate random zone usage
       zones[i].flowRate = random(0, 100) / 10.0;
-      zones[i].dailyUsage += zones[i].flowRate / 60.0;  // Convert L/min to L
+      zones[i].dailyUsage += zones[i].flowRate / 4.0;  // litres in one 15 s step
       
       // Check zone-specific leaks
       if (zones[i].flowRate > 0.1) {
@@ -1142,11 +1101,6 @@ void setup() {
   }
   loadConfig();
   
-  // Initialize SPIFFS for data logging
-  if (!SPIFFS.begin(true)) {
-    Serial.println("SPIFFS initialization failed");
-  }
-  
   // Initialize WiFi
   Serial.print("Connecting to WiFi");
   WiFi.begin(ssid.c_str(), password.c_str());
@@ -1169,18 +1123,20 @@ void setup() {
   // Initialize web server
   server.on("/", handleRoot);
   server.on("/api/status", handleAPIStatus);
-  server.on("/api/valve/toggle", []() {
+  // POST only, so a link, an image or a browser prefetch cannot move the valve
+  server.on("/api/valve/toggle", HTTP_POST, []() {
     bool currentState = digitalRead(VALVE_RELAY_PIN);
     handleValve(!currentState);
     server.send(200, "text/plain", currentState ? "Valve closed" : "Valve opened");
   });
-  server.on("/analytics", handleAnalytics);
   server.on("/alerts", handleAlertsPage);
-  server.on("/api/alerts/acknowledge", []() {
-    for (int i = 0; i < MAX_ALERTS; i++) {
-      alerts[i].acknowledged = true;
+  server.on("/api/alerts/acknowledge", HTTP_POST, []() {
+    if (server.hasArg("id")) {
+      acknowledgeAlert(server.arg("id").toInt());
+    } else {
+      for (int i = 0; i < MAX_ALERTS; i++) acknowledgeAlert(i);
     }
-    server.send(200, "text/plain", "All alerts acknowledged");
+    server.send(200, "text/plain", "Acknowledged");
   });
   
   server.begin();
@@ -1199,7 +1155,7 @@ void setup() {
   addTask("CheckSystemHealth", 10000, checkSystemHealth);
   addTask("UpdateLED", 100, updateLEDStatus);
   addTask("SaveHistory", 10000, saveToHistory);
-  addTask("SyncTime", 3600000, syncTime);
+  addTask("SyncTime", 60000, syncTime);  // retries each minute until synced, then hourly
   addTask("UpdateZones", 15000, updateZoneData);
   addTask("BackupData", 3600000, backupData);
   
@@ -1219,7 +1175,7 @@ void setup() {
 
 // ============ Flow Interrupt Handler ============
 void IRAM_ATTR pulseCounter() {
-  flow.pulseCount++;
+  flow.pulseCount = flow.pulseCount + 1;
 }
 
 // ============ Main Flow Update Function ============
@@ -1230,9 +1186,12 @@ void updateFlowData() {
   
   if (deltaTime >= UPDATE_INTERVAL) {
     // Calculate flow
-    detachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN));
-    
-    float litres = flow.pulseCount / flow.pulsesPerLitre;
+    noInterrupts();
+    unsigned long pulses = flow.pulseCount;
+    flow.pulseCount = 0;
+    interrupts();
+
+    float litres = pulses / flow.pulsesPerLitre;
     flow.instantaneousFlow = litres / (deltaTime / 1000.0);  // L/s
     flow.flowRate = flow.instantaneousFlow * 60.0;           // L/min
     
@@ -1243,21 +1202,13 @@ void updateFlowData() {
     flow.monthlyLitres += litres;
     flow.yearlyLitres += litres;
     
-    // Reset pulse count
-    flow.pulseCount = 0;
-    
-    // Reattach interrupt
-    attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseCounter, FALLING);
-    
     lastUpdate = now;
   }
 }
 
 // ============ Data Backup ============
 void backupData() {
-  // Placeholder for data backup functionality
-  // Could save to SPIFFS, SD card, or cloud
-  logEvent("System", "Data backup completed", 2, "Storage");
+  saveConfig();  // hourly, so a power cut loses at most one hour of the running total
 }
 
 // ============ Main Loop ============
@@ -1268,10 +1219,11 @@ void loop() {
   // Run scheduled tasks
   runScheduledTasks();
   
-  // Daily reset at midnight
+  // Daily reset, every 24 hours after power-up
   static unsigned long lastDayReset = 0;
   if (millis() - lastDayReset > 86400000) {  // 24 hours
-    flow.dailyLitres = 0;
+    closeDay();
+    for (int i = 0; i < zoneCount; i++) zones[i].dailyUsage = 0;
     billing.dailyCost = 0;
     lastDayReset = millis();
     
@@ -1295,8 +1247,7 @@ void loop() {
     logEvent("System", "Daily reset performed", 1, "System");
   }
   
-  // Manual reset check (for development)
-  static unsigned long lastManualReset = 0;
+  // Serial commands (for development)
   if (Serial.available()) {
     String cmd = Serial.readStringUntil('\n');
     cmd.trim();

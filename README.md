@@ -72,8 +72,8 @@ Calculates:
 
 * Average flow
 * Peak and minimum flow
-* Usage percentiles
-* Weekly trend analysis
+* Usage percentiles and median
+* Today's usage against the last seven days
 
 Key function:
 
@@ -85,7 +85,7 @@ updateStatistics()
 
 ### 4.3 Prediction Module
 
-Implements a weighted moving average model to estimate:
+Uses a weighted average of the last seven finished days to estimate the values below. It needs one full day of data before it shows anything.
 
 * Daily consumption
 * Weekly consumption
@@ -212,7 +212,6 @@ Monitors:
 
 * Free memory
 * Wi-Fi signal strength
-* CPU load (simulated)
 * System uptime
 
 Key function:
@@ -250,7 +249,7 @@ Scheduled tasks include:
 * Water quality
 * Billing
 * LED status
-* Data backup
+* Saving settings and the running total
 
 ---
 
@@ -260,11 +259,10 @@ The system uses:
 
 ### EEPROM
 
-Stores:
+Stores, once an hour:
 
-* Thresholds
-* Configuration
-* Device information
+* Alert thresholds
+* Valve, sound and LED switches
 * Total consumption
 
 Functions:
@@ -273,13 +271,6 @@ Functions:
 saveConfig()
 loadConfig()
 ```
-
-### SPIFFS
-
-Used for:
-
-* Data logging
-* Backup storage
 
 ---
 
@@ -314,7 +305,8 @@ Runs continuously:
 | ------------------- | ------------------ |
 | `/`                 | Main dashboard     |
 | `/api/status`       | JSON system status |
-| `/api/valve/toggle` | Toggle valve       |
+| `/api/valve/toggle` | Toggle valve (POST) |
+| `/api/alerts/acknowledge` | Acknowledge all alerts, or one with `?id=` (POST) |
 | `/alerts`           | Alerts page        |
 
 ---
@@ -332,7 +324,17 @@ status      → Print system status
 
 ---
 
-## 9. Technologies Used
+## 9. Limits
+
+* The dashboard has no login. Anyone on the same Wi-Fi network can open it and move the valve, so keep the board on a trusted network.
+* pH, turbidity, conductivity, chlorine, pressure and the zones other than Main Supply are simulated values. Only flow and temperature come from sensors.
+* E-mail and SMS alerts are logged, not sent: `sendNotification()` is the place to add a service.
+* Set `ssid`, `password` and `timezone` at the top of the sketch before flashing.
+* The sketch compiles for ESP32 with Arduino core 3.3.4 and ArduinoJson 6.21.5. This version has not been run on a board yet.
+
+---
+
+## 10. Technologies Used
 
 * Embedded C/C++
 * Arduino framework
@@ -340,12 +342,11 @@ status      → Print system status
 * Wi-Fi networking
 * Web server interface
 * EEPROM storage
-* SPIFFS file system
 * JSON data exchange
 
 ---
 
-## 10. Authors
+## 11. Authors
 
 Angel Lalu
 Divya Bharti
@@ -353,7 +354,7 @@ Shreyas S
 
 ---
 
-## 11. License
+## 12. License
 
 This software is an original, unpublished work protected under the Copyright Act, 1957 (India).
 All rights reserved.
